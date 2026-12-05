@@ -32,6 +32,8 @@ public class JobQueryService {
             String experience,
             String degree,
             String status,
+            Integer matchScore,
+            String matchReason,
             String hrName,
             String url,
             String createdAt,
@@ -123,6 +125,9 @@ public class JobQueryService {
                 .append(shape.experience()).append(" AS experience, ")
                 .append(shape.degree()).append(" AS degree, ")
                 .append(shape.status()).append(" AS status, ")
+                .append("zhilian".equals(shape.platform())
+                        ? "match_score AS match_score, match_reason AS match_reason, "
+                        : "NULL AS match_score, NULL AS match_reason, ")
                 .append(shape.hr()).append(" AS hr, ")
                 .append(shape.url()).append(" AS url, ")
                 .append(shape.created()).append(" AS created, ")
@@ -176,6 +181,8 @@ public class JobQueryService {
                 shape.booleanStatus()
                         ? (numberOrZero(rs, "status") == 1 ? "已投递" : "未投递")
                         : blankToDash(rs.getString("status")),
+                nullableInt(rs, "match_score"),
+                text(rs.getString("match_reason")),
                 blankToDash(rs.getString("hr")),
                 text(rs.getString("url")),
                 text(rs.getString("created")),
@@ -188,6 +195,15 @@ public class JobQueryService {
             return rs.getInt(column);
         } catch (java.sql.SQLException ignored) {
             return 0;
+        }
+    }
+
+    private static Integer nullableInt(java.sql.ResultSet rs, String column) {
+        try {
+            Object value = rs.getObject(column);
+            return value == null ? null : ((Number) value).intValue();
+        } catch (java.sql.SQLException ignored) {
+            return null;
         }
     }
 

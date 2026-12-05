@@ -1,6 +1,9 @@
 package com.getjobs.worker.boss;
 
+import com.getjobs.application.service.AiService;
 import com.getjobs.application.service.BossService;
+import com.getjobs.application.service.DeliveryFailureService;
+import com.getjobs.application.service.DeliveryQuotaService;
 import com.getjobs.worker.utils.Job;
 import com.getjobs.worker.utils.PlaywrightUtil;
 import com.microsoft.playwright.*;
@@ -17,7 +20,12 @@ class BossRepeatChatTest {
     @CsvSource({"立即沟通,false,true,false", "立即沟通,true,true,false", "继续沟通,false,false,false", "继续沟通,true,true,false", "立即沟通,,true,false", "继续沟通,,false,false", "已关闭,true,false,false", "继续沟通,true,false,true"})
     void sendsOnlyWhenButtonAndSwitchAllow(String text, Boolean enabled, boolean expected, boolean emptyMessages) throws Exception {
         BossService service = mock(BossService.class);
-        Boss boss = new Boss(service, null, null);
+        AiService aiService = mock(AiService.class);
+        when(aiService.getStringSetting(anyString(), anyString())).thenReturn("");
+        when(aiService.getBoolSetting(anyString(), anyBoolean())).thenReturn(false);
+        DeliveryQuotaService quotaService = mock(DeliveryQuotaService.class);
+        DeliveryFailureService failureService = mock(DeliveryFailureService.class);
+        Boss boss = new Boss(service, aiService, null, quotaService, failureService);
         BossConfig config = new BossConfig();
         config.setAllowRepeatChat(enabled);
         config.setSayHi("您好，希望进一步沟通。");

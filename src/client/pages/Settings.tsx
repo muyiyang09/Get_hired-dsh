@@ -50,6 +50,7 @@ const AI_COST_KEYS = [
   'AI_GREETING_BATCH',
   'AI_GREETING_POOL',
   'AI_SKIP_MISMATCH',
+  'AI_MATCH_MIN_SCORE',
   'AI_THINKING_MODE',
 ] as const
 
@@ -254,6 +255,8 @@ export function Settings(): React.ReactElement {
     if (key === 'AI_GREETING_POOL') return AI_POOL_DEFAULT
     // 岗位匹配过滤默认关闭：它会给每个岗位多一次调用
     if (key === 'AI_SKIP_MISMATCH') return '0'
+    // 智联匹配分低于 60 不投
+    if (key === 'AI_MATCH_MIN_SCORE') return '60'
     // 默认关闭思考：与后端 AI_DISABLE_THINKING=true 的既有行为保持一致
     if (key === 'AI_THINKING_MODE') return 'off'
     return ''
@@ -723,8 +726,34 @@ export function Settings(): React.ReactElement {
                 />
                 <span style={{ fontWeight: 600 }}>AI 岗位匹配过滤</span>
                 <span style={{ color: tokens.color.textMuted }}>
-                  开启后每个岗位先花一次很小的调用问模型「匹配吗」，不匹配就不投；调用次数会随投递数增加，按需开启
+                  开启后 Boss 逐岗判断「匹配吗」；智联会先生成 0-100 匹配分，低于阈值或模型明确不推荐的岗位不投。调用次数会随投递数增加，按需开启
                 </span>
+              </div>
+
+              <Field label="智联最低匹配分" hint="0-100，低于该分数不投；仅在开启 AI 岗位匹配过滤后生效">
+                <Input
+                  value={costForm['AI_MATCH_MIN_SCORE'] ?? ''}
+                  placeholder="60"
+                  onChange={(event) => {
+                    setCostForm((prev) => ({ ...prev, AI_MATCH_MIN_SCORE: event.target.value }))
+                    setCostSaved(undefined)
+                  }}
+                />
+              </Field>
+
+              <div style={{
+                padding: '10px 12px',
+                borderRadius: tokens.radius.md,
+                border: `1px solid ${tokens.color.border}`,
+                background: tokens.color.surfaceAlt,
+                fontSize: tokens.font.xs,
+                color: tokens.color.textMuted,
+                lineHeight: 1.7,
+              }}>
+                <div style={{ fontWeight: 600, color: tokens.color.text, marginBottom: 4 }}>匹配分怎么来的</div>
+                <div>模型按四项打分：技术栈/技能 <strong>40</strong> + 项目/实习经历 <strong>30</strong> + 行业/业务方向 <strong>15</strong> + 地点/薪资/学历/经验 <strong>15</strong>。</div>
+                <div>依据是你的「个人介绍」、岗位标题/公司/薪资/地点/经验/学历，以及能读到的岗位 JD；信息不足时按保守估计，不编造经历。</div>
+                <div>分数低于阈值，或模型明确不推荐，都会跳过；AI 调用失败不会跳过岗位。分数和理由会写到「数据」页的「匹配度」列。</div>
               </div>
             </div>
           ) : (

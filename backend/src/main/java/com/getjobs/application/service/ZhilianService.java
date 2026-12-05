@@ -19,6 +19,7 @@ import java.util.stream.Collectors;
 import jakarta.annotation.PostConstruct;
 import javax.sql.DataSource;
 import java.sql.Connection;
+import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.*;
 import java.util.stream.Collectors;
@@ -198,9 +199,35 @@ public class ZhilianService {
                 ")";
         try (Connection conn = dataSource.getConnection(); Statement stmt = conn.createStatement()) {
             stmt.execute(createSql);
+            // 老库没有 AI 匹配字段，启动时补齐，避免升级后查询直接报 no such column
+            ensureColumn(conn, "match_score", "INTEGER");
+            ensureColumn(conn, "match_recommend", "INTEGER");
+            ensureColumn(conn, "match_reason", "TEXT");
+            ensureColumn(conn, "match_keywords", "TEXT");
+            ensureColumn(conn, "match_missing", "TEXT");
+            ensureColumn(conn, "match_at", "DATETIME");
             log.info("确保 zhilian_data 表已存在");
         } catch (Exception e) {
             log.warn("创建 zhilian_data 表失败: {}", e.getMessage());
+        }
+    }
+
+    /** 幂等地补一列：PRAGMA 查不到才 ALTER，已有数据不受影响。 */
+    private void ensureColumn(Connection conn, String column, String definition) {
+        try (Statement stmt = conn.createStatement();
+             ResultSet rows = stmt.executeQuery("PRAGMA table_info(zhilian_data)")) {
+            while (rows.next()) {
+                if (column.equalsIgnoreCase(rows.getString("name"))) return;
+            }
+        } catch (Exception e) {
+            log.warn("读取 zhilian_data 表结构失败: {}", e.getMessage());
+            return;
+        }
+        try (Statement stmt = conn.createStatement()) {
+            stmt.execute("ALTER TABLE zhilian_data ADD COLUMN " + column + " " + definition);
+            log.info("zhilian_data 增加字段 {}", column);
+        } catch (Exception e) {
+            log.warn("zhilian_data 增加字段 {} 失败: {}", column, e.getMessage());
         }
     }
 
@@ -248,6 +275,47 @@ public class ZhilianService {
         com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<ZhilianJobDataEntity> uw =
                 new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<>();
         uw.eq("job_title", jobTitle).eq("company_name", companyName);
+        zhilianJobDataMapper.update(upd, uw);
+    }
+
+    public ZhilianJobDataEntity getByJobId(String jobId) {
+        if (jobId == null || jobId.trim().isEmpty()) return null;
+        QueryWrapper<ZhilianJobDataEntity> wrapper = new QueryWrapper<>();
+        wrapper.eq("job_id", jobId.trim()).last("LIMIT 1");
+        return zhilianJobDataMapper.selectOne(wrapper);
+    }
+
+    /** 保存 AI 匹配打分，供数据页展示和下次运行时复用。 */
+    public void markMatchResult(String jobId, int score, boolean recommend, String reason,
+                                String matched, String missing) {
+        if (jobId == null || jobId.trim().isEmpty()) return;
+        LocalDateTime now = LocalDateTime.now();
+        ZhilianJobDataEntity upd = new ZhilianJobDataEntity();
+        upd.setMatchScore(score);
+        upd.setMatchRecommend(recommend ? 1 : 0);
+        upd.setMatchReason(reason);
+        upd.setMatchKeywords(matched);
+        upd.setMatchMissing(missing);
+        upd.setMatchAt(now);
+        upd.setUpdateTime(now);
+        com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<ZhilianJobDataEntity> uw =
+                new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<>();
+        uw.eq("job_id", jobId.trim());
+        zhilianJobDataMapper.update(upd, uw);
+    }
+
+    /** 标记为 AI 过滤：状态改为已过滤，并把原因写进匹配理由。 */
+    public void markFilteredByJobId(String jobId, String reason) {
+        if (jobId == null || jobId.trim().isEmpty()) return;
+        LocalDateTime now = LocalDateTime.now();
+        ZhilianJobDataEntity upd = new ZhilianJobDataEntity();
+        upd.setDeliveryStatus("已过滤");
+        upd.setMatchReason(reason);
+        upd.setMatchAt(now);
+        upd.setUpdateTime(now);
+        com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<ZhilianJobDataEntity> uw =
+                new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<>();
+        uw.eq("job_id", jobId.trim());
         zhilianJobDataMapper.update(upd, uw);
     }
 

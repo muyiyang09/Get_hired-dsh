@@ -31,14 +31,14 @@ import java.util.List;
 @Service
 public class JobExportService {
 
-    /** 12 列，顺序即写出顺序。 */
+    /** 14 列，顺序即写出顺序。 */
     private static final String[] HEADERS = {
             "平台", "公司", "岗位", "薪资", "地点", "经验",
-            "学历", "投递状态", "HR", "链接", "抓取时间", "更新时间"
+            "学历", "投递状态", "匹配分", "匹配原因", "HR", "链接", "抓取时间", "更新时间"
     };
 
     /** 各列宽度（字符数），中文用 2 个字符宽估算，略宽于英文。 */
-    private static final int[] WIDTHS = {8, 28, 30, 14, 14, 12, 10, 12, 12, 46, 20, 20};
+    private static final int[] WIDTHS = {8, 28, 30, 14, 14, 12, 10, 12, 10, 40, 12, 46, 20, 20};
 
     private final JobQueryService queryService;
 
@@ -86,6 +86,8 @@ public class JobExportService {
                 String[] values = {
                         label(item.platform()), item.company(), item.title(), item.salary(),
                         item.location(), item.experience(), item.degree(), item.status(),
+                        item.matchScore() == null ? "" : String.valueOf(item.matchScore()),
+                        item.matchReason(),
                         item.hrName(), item.url(), item.createdAt(), item.updatedAt()
                 };
                 for (int column = 0; column < values.length; column++) {

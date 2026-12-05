@@ -1,6 +1,7 @@
 package com.getjobs.worker.zhilian;
 
 import com.getjobs.application.entity.ZhilianJobDataEntity;
+import com.getjobs.application.service.AiJobMatchService;
 import com.getjobs.application.service.ZhilianService;
 import com.getjobs.worker.utils.Job;
 import com.getjobs.worker.utils.JobUtils;
@@ -13,6 +14,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.context.annotation.Scope;
 import org.springframework.stereotype.Component;
 
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Supplier;
@@ -46,18 +48,33 @@ public class ZhiLian {
     private static final String HOME_URL = "https://www.zhaopin.com/sou/";
 
     private final ZhilianService zhilianService;
+    private final AiJobMatchService aiJobMatchService;
+
+    /** 匹配分缓存有效期：同一岗位 7 天内不重复调用模型。 */
+    private static final int MATCH_CACHE_DAYS = 7;
 
     private static class PageJob {
         int index;
         String jobId;
         String jobTitle;
         String companyName;
+        String jobLink;
+        String salary;
+        String location;
+        String experience;
+        String degree;
 
-        PageJob(int index, String jobId, String jobTitle, String companyName) {
+        PageJob(int index, String jobId, String jobTitle, String companyName, String jobLink,
+                String salary, String location, String experience, String degree) {
             this.index = index;
             this.jobId = jobId;
             this.jobTitle = jobTitle;
             this.companyName = companyName;
+            this.jobLink = jobLink;
+            this.salary = salary;
+            this.location = location;
+            this.experience = experience;
+            this.degree = degree;
         }
     }
 
@@ -284,7 +301,8 @@ public class ZhiLian {
                     log.warn("采集岗位数据失败: {}", ex.getMessage());
                 }
 
-                jobs.add(new PageJob(i, jobId, jobTitle, companyName));
+                jobs.add(new PageJob(i, jobId, jobTitle, companyName, jobLink,
+                        salary, location, experience, degree));
             }
 
             // 统一保存采集到的一整页岗位
@@ -311,6 +329,30 @@ public class ZhiLian {
                     log.info("岗位【{}】未找到立即投递按钮，跳过", pj.jobTitle);
                     continue;
                 }
+
+                // 投递前先做 AI 匹配打分：低分岗位不点投递按钮，结果落库供数据页展示
+                if (aiJobMatchService.enabled()) {
+                    AiJobMatchService.MatchResult match = evaluateMatch(pj);
+                    if (match != null) {
+                        int minScore = aiJobMatchService.minScore();
+                        if (match.shouldSkip(minScore)) {
+                            String reason = "AI匹配分 " + match.score() + "（阈值 " + minScore + "）"
+                                    + (match.reason().isEmpty() ? "" : "：" + match.reason());
+                            try {
+                                zhilianService.markFilteredByJobId(pj.jobId, reason);
+                            } catch (Exception markEx) {
+                                log.warn("标记 AI 过滤失败: {}", markEx.getMessage());
+                            }
+                            log.info("AI 匹配分 {} 低于阈值 {}，跳过岗位：{} | 公司：{} | 原因：{}",
+                                    match.score(), minScore, pj.jobTitle, pj.companyName, match.reason());
+                            sendProgress("AI 匹配不足，跳过：" + pj.jobTitle, pj.index + 1, jobs.size());
+                            continue;
+                        }
+                        log.info("AI 匹配分 {}，继续投递：{} | 公司：{}",
+                                match.score(), pj.jobTitle, pj.companyName);
+                    }
+                }
+
                 try {
                     // 点击前：注册监听器，统一关闭由当前页面打开的新窗口（弹出页）
                     java.util.function.Consumer<Page> closer = (Page newPage) -> {
@@ -365,6 +407,75 @@ public class ZhiLian {
             }
             return false;
         }
+    }
+
+    /**
+     * 评估一个岗位：优先复用 7 天内的打分结果，否则抓 JD 后调用模型。
+     *
+     * <p>JD 抓取失败（详情页打不开、选择器变化）时退回用标题/公司/薪资等
+     * 列表字段打分，不阻塞投递。
+     */
+    private AiJobMatchService.MatchResult evaluateMatch(PageJob job) {
+        ZhilianJobDataEntity existing = zhilianService.getByJobId(job.jobId);
+        if (existing != null && existing.getMatchScore() != null && existing.getMatchAt() != null
+                && existing.getMatchAt().isAfter(LocalDateTime.now().minusDays(MATCH_CACHE_DAYS))) {
+            return new AiJobMatchService.MatchResult(
+                    existing.getMatchScore(),
+                    existing.getMatchRecommend() == null || existing.getMatchRecommend() == 1,
+                    existing.getMatchReason() == null ? "" : existing.getMatchReason(),
+                    splitKeywords(existing.getMatchKeywords()),
+                    splitKeywords(existing.getMatchMissing())
+            );
+        }
+        String jd = fetchJobDescription(job.jobLink);
+        AiJobMatchService.MatchResult result = aiJobMatchService.evaluate(
+                job.jobTitle, job.companyName, job.salary, job.location, job.experience, job.degree, jd);
+        if (result != null) {
+            try {
+                zhilianService.markMatchResult(job.jobId, result.score(), result.recommend(),
+                        result.reason(), result.matchedText(), result.missingText());
+            } catch (Exception error) {
+                log.warn("保存 AI 匹配结果失败: {}", error.getMessage());
+            }
+        }
+        return result;
+    }
+
+    /** 打开岗位详情页读取 JD；只读操作，失败返回空串。 */
+    private String fetchJobDescription(String link) {
+        if (link == null || link.isBlank()) return "";
+        String url = link.trim();
+        if (url.startsWith("//")) url = "https:" + url;
+        else if (url.startsWith("/")) url = "https://www.zhaopin.com" + url;
+        Page detail = null;
+        try {
+            detail = page.context().newPage();
+            detail.navigate(url, new Page.NavigateOptions().setTimeout(15_000));
+            Locator box = detail.locator(".describtion-card").first();
+            if (box.count() == 0) {
+                box = detail.locator(".job-detail__content, .describtion, [class*='describtion']").first();
+            }
+            if (box.count() == 0) return "";
+            box.waitFor(new Locator.WaitForOptions().setTimeout(6_000));
+            String text = box.innerText();
+            return text == null ? "" : text.trim();
+        } catch (Exception error) {
+            log.debug("读取岗位 JD 失败: {} - {}", url, error.getMessage());
+            return "";
+        } finally {
+            if (detail != null) {
+                try { detail.close(); } catch (Exception ignored) { }
+            }
+        }
+    }
+
+    private static List<String> splitKeywords(String text) {
+        if (text == null || text.isBlank()) return List.of();
+        return java.util.Arrays.stream(text.split("[、,，]"))
+                .map(String::trim)
+                .filter(item -> !item.isEmpty())
+                .limit(8)
+                .toList();
     }
 
     /**

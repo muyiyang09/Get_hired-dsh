@@ -69,6 +69,20 @@ export function Data(): React.ReactElement {
     <Badge tone={String(item['deliveryStatus'] ?? item['delivered'] ?? '').includes('已') ? 'success' : 'neutral'}>
       {String(item['deliveryStatus'] ?? (Number(item['delivered'] ?? 0) === 1 ? '已投递' : '未投递'))}
     </Badge>,
+    (() => {
+      const raw = item['matchScore'] ?? item['match_score']
+      const score = raw === null || raw === undefined || raw === '' ? undefined : Number(raw)
+      if (score === undefined || Number.isNaN(score)) {
+        return <span style={{ color: tokens.color.textFaint }}>—</span>
+      }
+      const tone = score >= 80 ? 'success' : score >= 60 ? 'warning' : 'danger'
+      const reason = String(item['matchReason'] ?? item['match_reason'] ?? '')
+      return (
+        <span title={reason || undefined}>
+          <Badge tone={tone}>{Math.round(score)}</Badge>
+        </span>
+      )
+    })(),
     String(item['hrActiveStatus'] ?? item['hr_active_status'] ?? '—'),
     <span style={{ color: tokens.color.textFaint }}>{timeLabel(item['updatedAt'] ?? item['update_time'])}</span>,
   ])
@@ -268,7 +282,7 @@ export function Data(): React.ReactElement {
           <Field label="投递状态">
             <Input
               value={status}
-              placeholder="已投递 / 未投递"
+              placeholder="已投递 / 未投递 / 已过滤"
               onChange={(event) => { setStatus(event.target.value); setPage(1) }}
             />
           </Field>
@@ -301,7 +315,7 @@ export function Data(): React.ReactElement {
           {jobs.loading ? <Skeleton height={240} /> : (
             <>
               <Table
-                headers={['公司', '岗位', '薪资', '地点', '状态', 'HR', '更新']}
+                headers={['公司', '岗位', '薪资', '地点', '状态', '匹配度', 'HR', '更新']}
                 rows={rows}
                 empty={<Empty title="没有匹配的岗位" hint="换个平台或清空筛选条件" />}
                 maxHeight={420}

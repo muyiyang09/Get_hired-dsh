@@ -15,11 +15,11 @@
   "author": "mattan",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/whishi47/dsh-get-jobs.git"
+    "url": "git+https://github.com/muyiyang09/Get_hired-dsh.git"
   },
-  "homepage": "https://github.com/whishi47/dsh-get-jobs#readme",
+  "homepage": "https://github.com/muyiyang09/Get_hired-dsh#readme",
   "bugs": {
-    "url": "https://github.com/whishi47/dsh-get-jobs/issues"
+    "url": "https://github.com/muyiyang09/Get_hired-dsh/issues"
   },
   "type": "module",
   "main": "lib/index.js",
