@@ -5,10 +5,10 @@
  * reason instead of a silent empty draft.
  * @module dsh-get-jobs/client/pages/resume
  */
-import React, { useRef, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 
-import type { ResumeEvaluation, ResumeImageResult } from '../api.js'
-import { Badge, Button, Card, Empty, ErrorState, Field, Icon, Skeleton, Spacer, Textarea } from '../components.js'
+import type { AutoTailorState, ResumeEvaluation, ResumeImageResult, TailoredResume } from '../api.js'
+import { Badge, Button, Card, Empty, ErrorState, Field, Icon, Input, Skeleton, Spacer, Textarea, Toggle } from '../components.js'
 import { useBackend, useResource } from '../hooks.js'
 import { pageStyle, tokens } from '../theme.js'
 
@@ -48,6 +48,19 @@ async function errorMessage(response: Response, fallback: string): Promise<strin
   return text && text.length < 300 ? text : fallback
 }
 
+/** Trigger a browser download for an already-fetched blob. */
+function downloadBlob(blob: Blob, filename: string): void {
+  if (typeof URL.createObjectURL !== 'function') return
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
 /** Two-step flow: parse → review → apply. Plus scoring and report export. */
 export function Resume(): React.ReactElement {
   const backend = useBackend()
@@ -63,6 +76,22 @@ export function Resume(): React.ReactElement {
   const [imaging, setImaging] = useState(false)
   const [imageResult, setImageResult] = useState<ResumeImageResult | undefined>(undefined)
   const [imageError, setImageError] = useState<string | undefined>(undefined)
+  // 按 JD 定制：JD/岗位信息由用户粘贴，生成结果只保存在当前面板内存里
+  const [jd, setJd] = useState('')
+  const [jobTitle, setJobTitle] = useState('')
+  const [company, setCompany] = useState('')
+  const [tailoring, setTailoring] = useState(false)
+  const [tailored, setTailored] = useState<TailoredResume | undefined>(undefined)
+  const [tailorError, setTailorError] = useState<string | undefined>(undefined)
+  const [tailorNotice, setTailorNotice] = useState<string | undefined>(undefined)
+  const [exporting, setExporting] = useState<'docx' | 'pdf' | undefined>(undefined)
+  // HR 要简历时自动生成：开关、最近扫描状态和自动生成结果
+  const [autoState, setAutoState] = useState<AutoTailorState | undefined>(undefined)
+  const [autoBusy, setAutoBusy] = useState(false)
+  const [autoError, setAutoError] = useState<string | undefined>(undefined)
+  const [autoNotice, setAutoNotice] = useState<string | undefined>(undefined)
+  const autoSeenRef = useRef<number | undefined>(undefined)
+  const autoInitializedRef = useRef(false)
   const inputRef = useRef<HTMLInputElement>(null)
   // 评估要重新上传原始文件（后端不保存简历），所以这里留住最近一次选择
   const lastFile = useRef<File | undefined>(undefined)
@@ -78,6 +107,9 @@ export function Resume(): React.ReactElement {
     setError(undefined)
     setNotice(undefined)
     setEvalError(undefined)
+    setTailored(undefined)
+    setTailorError(undefined)
+    setTailorNotice(undefined)
     lastFile.current = file
     setFileName(file.name)
     try {
@@ -89,6 +121,9 @@ export function Resume(): React.ReactElement {
       setDraft(payload.draft ?? {})
       setMeta(payload.meta)
       setNotice(`已解析 ${file.name}`)
+      // 解析成功时后端已把这简历存到本机数据库；刷新一下自动生成卡片里的保存状态，
+      // 不用等 60 秒轮询，也不用再上传一次文件。
+      void api.autoTailorState().then(setAutoState).catch(() => {})
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : String(caught))
     } finally {
@@ -125,7 +160,7 @@ export function Resume(): React.ReactElement {
 
   /** 让模型给简历打分。耗时通常 10-30 秒，期间按钮与卡片都显示 loading。 */
   async function evaluate(): Promise<void> {
-    if (!api || !lastFile.current) {
+    if (!api || (!lastFile.current && !fileName)) {
       setEvalError('请先导入一份简历，再开始评估。')
       return
     }
@@ -166,7 +201,7 @@ export function Resume(): React.ReactElement {
    * 投递时勾着「发送图片简历」就会发这张图，不需要用户再去投递配置页传一次。
    */
   async function generateImage(): Promise<void> {
-    if (!api || !lastFile.current) {
+    if (!api || (!lastFile.current && !fileName)) {
       setImageError('请先导入一份简历，再生成。')
       return
     }
@@ -181,6 +216,154 @@ export function Resume(): React.ReactElement {
       setImageError(caught instanceof Error ? caught.message : String(caught))
     } finally {
       setImaging(false)
+    }
+  }
+
+  /** 按 JD 生成一页纸定制简历（只返回结构化内容，不落盘）。 */
+  async function tailor(): Promise<void> {
+    if (!api || (!lastFile.current && !fileName)) {
+      setTailorError('请先导入一份简历，再按 JD 定制。')
+      return
+    }
+    if (jd.trim().length < 10) {
+      setTailorError('请先粘贴目标岗位的 JD（至少 10 个字）。')
+      return
+    }
+    setTailoring(true)
+    setTailorError(undefined)
+    setTailorNotice(undefined)
+    try {
+      const payload = await api.tailorResume(lastFile.current, jd.trim(), jobTitle.trim(), company.trim())
+      setTailored(payload.resume)
+      setTailorNotice(payload.generatedAt ? `生成于 ${payload.generatedAt}` : '已生成定制简历')
+    } catch (caught) {
+      setTailorError(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setTailoring(false)
+    }
+  }
+
+  /** 下载定制简历 DOCX/PDF。 */
+  async function downloadTailored(format: 'docx' | 'pdf'): Promise<void> {
+    if (!api || !tailored) return
+    setExporting(format)
+    setTailorError(undefined)
+    try {
+      const blob = await api.exportTailoredResume(tailored, format, jobTitle.trim(), company.trim())
+      if (typeof URL.createObjectURL !== 'function') return
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      const name = [company.trim(), jobTitle.trim()].filter(Boolean).join('-')
+        .replace(/[\\/:*?"<>|\s]+/g, '_') || '目标岗位'
+      link.download = `定制简历-${name}.${format}`
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      setTimeout(() => URL.revokeObjectURL(url), 1000)
+    } catch (caught) {
+      setTailorError(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setExporting(undefined)
+    }
+  }
+
+  /** 开启/关闭「HR 要简历时自动生成」；开启时顺手保存当前简历文本。 */
+  async function toggleAuto(next: boolean): Promise<void> {
+    if (!api || autoBusy) return
+    setAutoBusy(true)
+    setAutoError(undefined)
+    setAutoNotice(undefined)
+    try {
+      const state = await api.setAutoTailor(next, next ? lastFile.current ?? undefined : undefined)
+      setAutoState(state)
+      setAutoNotice(next ? '已开启：HR 要简历时会自动生成并提醒你' : '已关闭自动生成')
+      if (next && typeof Notification !== 'undefined' && Notification.permission === 'default') {
+        void Notification.requestPermission()
+      }
+    } catch (caught) {
+      setAutoError(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setAutoBusy(false)
+    }
+  }
+
+  /** 手动触发一轮 Boss 聊天扫描。 */
+  async function scanNow(): Promise<void> {
+    if (!api || autoBusy) return
+    setAutoBusy(true)
+    setAutoError(undefined)
+    setAutoNotice(undefined)
+    try {
+      const result = await api.scanAutoTailor()
+      setAutoNotice(result.message || '已开始扫描')
+      if (result.state) setAutoState(result.state)
+    } catch (caught) {
+      setAutoError(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setAutoBusy(false)
+    }
+  }
+
+  /** 重试一条失败的自动生成结果。 */
+  async function retryAuto(id: number): Promise<void> {
+    if (!api || autoBusy) return
+    setAutoBusy(true)
+    setAutoError(undefined)
+    try {
+      const result = await api.retryAutoTailor(id)
+      setAutoNotice(result.message || '已重新生成')
+      if (result.state) setAutoState(result.state)
+    } catch (caught) {
+      setAutoError(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setAutoBusy(false)
+    }
+  }
+
+  /** 下载自动生成结果。 */
+  async function downloadAuto(id: number, format: 'docx' | 'pdf'): Promise<void> {
+    if (!api || autoBusy) return
+    setAutoBusy(true)
+    setAutoError(undefined)
+    try {
+      const blob = await api.downloadAutoTailor(id, format)
+      const item = autoState?.results.find((result) => result.id === id)
+      const name = [item?.company, item?.jobName].filter(Boolean).join('-')
+        .replace(/[\\/:*?"<>|\s]+/g, '_') || '目标岗位'
+      downloadBlob(blob, `定制简历-${name}.${format}`)
+    } catch (caught) {
+      setAutoError(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setAutoBusy(false)
+    }
+  }
+
+  /** 清除保存的简历文本，同时关闭自动生成。 */
+  async function clearAutoProfile(): Promise<void> {
+    if (!api || autoBusy) return
+    setAutoBusy(true)
+    setAutoError(undefined)
+    try {
+      const state = await api.clearAutoTailorProfile()
+      setAutoState(state)
+      // 保存的简历没了，页面上的恢复状态也一并清掉，避免显示"已就绪"却无法操作。
+      lastFile.current = undefined
+      setFileName(undefined)
+      setDraft(undefined)
+      setMeta(undefined)
+      setEvaluation(undefined)
+      setEvalError(undefined)
+      setImageResult(undefined)
+      setImageError(undefined)
+      setTailored(undefined)
+      setTailorError(undefined)
+      setNotice(undefined)
+      setAutoNotice('已清除保存的简历文本，并关闭自动生成')
+    } catch (caught) {
+      setAutoError(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setAutoBusy(false)
     }
   }
 
@@ -205,8 +388,68 @@ export function Resume(): React.ReactElement {
     }
   }
 
+  // 打开页面时恢复最近一次导入的简历：文件名、解析草稿和元信息。
+  // 正文留在后端，评估 / 定制 / 长图在没带文件时会自动改用已保存文本；
+  // 读取失败（旧后端或数据库问题）不打扰用户，手动导入照常可用。
+  useEffect(() => {
+    const client = api
+    if (!client) return
+    let cancelled = false
+    void client.resumeProfile().then((saved) => {
+      if (cancelled || !saved.exists) return
+      if (saved.filename) setFileName((current) => current ?? saved.filename)
+      if (saved.draft) setDraft((current) => current ?? (saved.draft as unknown as Draft))
+      if (saved.meta) setMeta((current) => current ?? (saved.meta as unknown as ParsedMeta))
+      setNotice((current) => current ?? (saved.filename
+        ? `已载入上次导入的简历：${saved.filename}`
+        : '已载入上次导入的简历'))
+    }).catch(() => {
+      // 恢复已保存简历是附加能力，读取失败不阻塞手动导入
+    })
+    return () => { cancelled = true }
+  }, [api])
+
+  useEffect(() => {
+    const client = api
+    if (!client) return
+    let cancelled = false
+    const load = async (): Promise<void> => {
+      try {
+        const state = await client.autoTailorState()
+        if (cancelled) return
+        setAutoState(state)
+        const latest = state.results?.[0]
+        if (!autoInitializedRef.current) {
+          autoInitializedRef.current = true
+          autoSeenRef.current = latest?.id
+        } else if (latest && latest.status === 'success' && latest.id !== autoSeenRef.current) {
+          autoSeenRef.current = latest.id
+          if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+            new Notification('HR 要简历，已生成适配简历', {
+              body: [latest.company, latest.jobName].filter(Boolean).join(' · ') || '打开简历页查看',
+            })
+          }
+        }
+      } catch {
+        // 自动生成状态是附加功能，读取失败不影响手动定制
+      }
+    }
+    void load()
+    const timer = window.setInterval(() => { void load() }, 60_000)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [api])
+
   const notes = draft?.notes ?? []
   const evaluating = busy === 'evaluate'
+  const tailoredSectionTitle: React.CSSProperties = {
+    fontSize: tokens.font.xs,
+    fontWeight: 600,
+    color: tokens.color.textMuted,
+    marginBottom: 4,
+  }
 
   return (
     <div style={pageStyle}>
@@ -269,8 +512,10 @@ export function Resume(): React.ReactElement {
         >
           {!draft ? (
             <Empty
-              title="还没有解析结果"
-              hint="支持文本型 PDF、DOCX、TXT、MD，10 MB 以内。扫描件不在本期支持范围内。"
+              title={fileName ? '已保存简历，暂无解析草稿' : '还没有解析结果'}
+              hint={fileName
+                ? `已载入：${fileName}，可直接评估或按 JD 定制；重新导入一次即可恢复解析草稿。`
+                : '支持文本型 PDF、DOCX、TXT、MD，10 MB 以内。扫描件不在本期支持范围内。'}
               action={<Button icon="upload" onClick={() => inputRef.current?.click()}>选择文件</Button>}
             />
           ) : (
@@ -457,6 +702,285 @@ export function Resume(): React.ReactElement {
       </Card>
 
       <Card
+        title="按 JD 定制简历"
+        actions={(
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            {tailorNotice ? <Badge tone="success">{tailorNotice}</Badge> : null}
+            <Button
+              tone="primary"
+              icon="check"
+              onClick={tailor}
+              disabled={tailoring || busy !== undefined || !api || !fileName}
+            >
+              {tailoring ? '生成中…' : tailored ? '重新生成' : '生成定制简历'}
+            </Button>
+          </div>
+        )}
+        compact
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: tokens.space(3) }}>
+          <div style={{
+            padding: '10px 12px',
+            borderRadius: tokens.radius.md,
+            border: `1px solid ${autoState?.enabled ? tokens.color.accent : tokens.color.border}`,
+            background: autoState?.enabled ? tokens.color.accentSoft : tokens.color.surface,
+            display: 'flex',
+            flexDirection: 'column',
+            gap: tokens.space(2),
+          }}>
+            <div style={{ display: 'flex', alignItems: 'flex-start', gap: 12 }}>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 600, fontSize: tokens.font.sm }}>
+                  HR 要简历时自动生成
+                  <Badge tone="neutral">仅 Boss</Badge>
+                  {autoState?.scanning ? <Badge tone="accent">扫描中</Badge> : null}
+                </div>
+                <div style={{ marginTop: 4, fontSize: tokens.font.xs, color: tokens.color.textMuted, lineHeight: 1.5 }}>
+                  每 5 分钟扫描 Boss 聊天，识别“发一份简历 / 附件简历”等请求，自动生成并在这里提醒你；不会自动发送。
+                  自动生成使用最近导入简历的纯文本（导入时已保存在本机数据库），可在下方清除。
+                </div>
+                {autoState ? (
+                  <div style={{ marginTop: 6, fontSize: tokens.font.xs, color: tokens.color.textMuted, lineHeight: 1.5 }}>
+                    {autoState.hasProfile
+                      ? `已保存：${autoState.profileFilename ?? '简历'}${autoState.profileUpdatedAt ? ' · ' + autoState.profileUpdatedAt : ''}`
+                      : '尚未保存简历文本'}
+                    {' · '}今日 {autoState.todayGenerated}/{autoState.dailyLimit}
+                    {autoState.lastScanAt ? ` · 最近扫描 ${autoState.lastScanAt}` : ''}
+                    {autoState.lastScanMessage ? ` · ${autoState.lastScanMessage}` : ''}
+                  </div>
+                ) : null}
+              </div>
+              <Toggle
+                checked={Boolean(autoState?.enabled)}
+                onChange={toggleAuto}
+                label="HR 要简历时自动生成"
+              />
+            </div>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+              <Button icon="refresh" onClick={scanNow} disabled={autoBusy || !autoState?.enabled}>
+                立即扫描
+              </Button>
+              {autoState?.hasProfile ? (
+                <Button onClick={clearAutoProfile} disabled={autoBusy}>清除已保存简历</Button>
+              ) : null}
+              {autoState && !autoState.browserReady ? (
+                <span style={{ fontSize: tokens.font.xs, color: tokens.color.textFaint }}>
+                  Boss 浏览器未启动，扫描时会自动拉起
+                </span>
+              ) : null}
+            </div>
+            {autoError ? <ErrorState message={autoError} /> : null}
+            {autoNotice ? (
+              <div style={{ fontSize: tokens.font.xs, color: tokens.color.success }}>{autoNotice}</div>
+            ) : null}
+            {autoState?.results && autoState.results.length > 0 ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <div style={{ ...tailoredSectionTitle, marginBottom: 0 }}>自动生成结果</div>
+                {autoState.results.slice(0, 6).map((result) => (
+                  <div key={result.id} style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    padding: '6px 8px',
+                    border: `1px solid ${tokens.color.border}`,
+                    borderRadius: tokens.radius.sm,
+                    background: tokens.color.surface,
+                  }}>
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ fontSize: tokens.font.sm, fontWeight: 600, color: tokens.color.text }}>
+                        {[result.company, result.jobName].filter(Boolean).join(' · ') || '未命名岗位'}
+                      </div>
+                      <div style={{
+                        fontSize: tokens.font.xs,
+                        color: result.status === 'failed' ? tokens.color.danger : tokens.color.textMuted,
+                        whiteSpace: 'nowrap',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                      }}>
+                        {result.status === 'failed'
+                          ? (result.error || '生成失败')
+                          : `已生成 · ${result.createdAt ?? ''}`}
+                      </div>
+                    </div>
+                    {result.status === 'failed' ? (
+                      <Button icon="refresh" onClick={() => retryAuto(result.id)} disabled={autoBusy}>重试</Button>
+                    ) : (
+                      <>
+                        {result.hasDocx ? (
+                          <Button icon="export" onClick={() => downloadAuto(result.id, 'docx')} disabled={autoBusy}>
+                            DOCX
+                          </Button>
+                        ) : null}
+                        {result.hasPdf ? (
+                          <Button icon="export" onClick={() => downloadAuto(result.id, 'pdf')} disabled={autoBusy}>
+                            PDF
+                          </Button>
+                        ) : null}
+                      </>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : null}
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: tokens.space(3) }}>
+            <Field label="目标岗位（可选）">
+              <Input
+                value={jobTitle}
+                placeholder="如：大模型算法工程师"
+                onChange={(event) => { setJobTitle(event.target.value); setTailorError(undefined) }}
+              />
+            </Field>
+            <Field label="公司（可选）">
+              <Input
+                value={company}
+                placeholder="如：字节跳动"
+                onChange={(event) => { setCompany(event.target.value); setTailorError(undefined) }}
+              />
+            </Field>
+          </div>
+
+          <Field
+            label="目标 JD"
+            hint="从招聘网站复制完整岗位描述；AI 只基于刚导入的简历改写，不编造经历"
+          >
+            <Textarea
+              value={jd}
+              rows={6}
+              placeholder="粘贴岗位职责、任职要求、加分项…"
+              onChange={(event) => { setJd(event.target.value); setTailorError(undefined) }}
+            />
+          </Field>
+
+          <div style={{ fontSize: tokens.font.xs, color: tokens.color.textMuted }}>
+            一次生成会消耗一次较大的模型调用（输出约 1-2k tokens）。右侧「AI 修改说明」只给你核对，不会写进导出的简历。
+          </div>
+
+          {tailoring ? (
+            <Skeleton height={200} />
+          ) : tailorError ? (
+            <ErrorState message={tailorError} onRetry={tailor} />
+          ) : !tailored ? (
+            <Empty
+              title="还没有定制结果"
+              hint={fileName
+                ? `已就绪：${fileName}。粘贴 JD 后点击「生成定制简历」，生成后可下载 DOCX / PDF。`
+                : '先导入一份简历，再按 JD 定制。'}
+              action={(
+                <Button icon="upload" onClick={() => inputRef.current?.click()}>
+                  选择简历
+                </Button>
+              )}
+            />
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: tokens.space(3) }}>
+              <div style={{ display: 'flex', alignItems: 'flex-end', gap: 10, flexWrap: 'wrap' }}>
+                <div style={{ fontSize: tokens.font.xl, fontWeight: 700 }}>{tailored.name || '个人简历'}</div>
+                {tailored.title ? <Badge tone="accent">{tailored.title}</Badge> : null}
+                {tailored.contact ? (
+                  <span style={{ fontSize: tokens.font.xs, color: tokens.color.textMuted }}>{tailored.contact}</span>
+                ) : null}
+                <Spacer />
+                <Button icon="export" onClick={() => downloadTailored('docx')} disabled={exporting !== undefined}>
+                  {exporting === 'docx' ? '导出中…' : '下载 DOCX'}
+                </Button>
+                <Button
+                  tone="primary"
+                  icon="export"
+                  onClick={() => downloadTailored('pdf')}
+                  disabled={exporting !== undefined}
+                >
+                  {exporting === 'pdf' ? '导出中…' : '下载 PDF'}
+                </Button>
+              </div>
+
+              {tailored.summary ? (
+                <div>
+                  <div style={tailoredSectionTitle}>核心摘要</div>
+                  <div style={readonlyBox(120)}>{tailored.summary}</div>
+                </div>
+              ) : null}
+
+              {tailored.skills && tailored.skills.length > 0 ? (
+                <div>
+                  <div style={tailoredSectionTitle}>技能</div>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    {tailored.skills.map((skill) => <Badge key={skill} tone="neutral">{skill}</Badge>)}
+                  </div>
+                </div>
+              ) : null}
+
+              {tailored.projects && tailored.projects.length > 0 ? (
+                <div>
+                  <div style={tailoredSectionTitle}>项目经历</div>
+                  {tailored.projects.map((project, index) => (
+                    <div key={`${project.name ?? 'project'}-${index}`} style={{ marginTop: 6 }}>
+                      <div style={{ fontSize: tokens.font.sm, fontWeight: 600 }}>
+                        {[project.name, project.role, project.period].filter(Boolean).join(' · ')}
+                      </div>
+                      <ul style={{ margin: '4px 0 0', paddingLeft: 18, fontSize: tokens.font.sm, color: tokens.color.textMuted }}>
+                        {(project.bullets ?? []).map((bullet, bulletIndex) => (
+                          <li key={bulletIndex}>{bullet}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+
+              {tailored.experience && tailored.experience.length > 0 ? (
+                <div>
+                  <div style={tailoredSectionTitle}>工作 / 实习经历</div>
+                  {tailored.experience.map((item, index) => (
+                    <div key={`${item.company ?? 'company'}-${index}`} style={{ marginTop: 6 }}>
+                      <div style={{ fontSize: tokens.font.sm, fontWeight: 600 }}>
+                        {[item.company, item.role, item.period].filter(Boolean).join(' · ')}
+                      </div>
+                      <ul style={{ margin: '4px 0 0', paddingLeft: 18, fontSize: tokens.font.sm, color: tokens.color.textMuted }}>
+                        {(item.bullets ?? []).map((bullet, bulletIndex) => (
+                          <li key={bulletIndex}>{bullet}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+
+              {tailored.education && tailored.education.length > 0 ? (
+                <div>
+                  <div style={tailoredSectionTitle}>教育经历</div>
+                  {tailored.education.map((item, index) => (
+                    <div key={`${item.school ?? 'school'}-${index}`} style={{ fontSize: tokens.font.sm, color: tokens.color.textMuted }}>
+                      {[item.school, item.major, item.degree, item.period].filter(Boolean).join(' · ')}
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+
+              {tailored.notes && tailored.notes.length > 0 ? (
+                <div style={{
+                  padding: '8px 10px',
+                  borderRadius: tokens.radius.md,
+                  border: `1px solid ${tokens.color.border}`,
+                  background: tokens.color.surface,
+                  fontSize: tokens.font.xs,
+                  color: tokens.color.textMuted,
+                }}>
+                  <div style={{ fontWeight: 600, marginBottom: 4, color: tokens.color.text }}>
+                    AI 修改说明（不会写入简历）
+                  </div>
+                  <ul style={{ margin: 0, paddingLeft: 18 }}>
+                    {tailored.notes.map((note, index) => <li key={index}>{note}</li>)}
+                  </ul>
+                </div>
+              ) : null}
+            </div>
+          )}
+        </div>
+      </Card>
+
+      <Card
         title="简历长图"
         actions={imageResult ? (
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -528,7 +1052,7 @@ export function Resume(): React.ReactElement {
 
       <div style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: tokens.font.xs, color: tokens.color.textFaint }}>
         <Icon name="alert" size={12} />
-        解析与评估使用你在「设置」里配置的大模型接口；长图由后端本地渲染，不上传第三方服务。简历只抽纯文本、不保存原始文件，原文也不会进日志。
+        解析与评估使用你在「设置」里配置的大模型接口；长图由后端本地渲染，不上传第三方服务。简历只抽纯文本、不保存原始文件；纯文本与解析草稿保存在本机数据库，下次打开可直接继续，原文不会进日志。
       </div>
     </div>
   )

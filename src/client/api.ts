@@ -189,6 +189,22 @@ export interface ResumeEvaluation {
   truncated?: boolean
 }
 
+/**
+ * The resume text last imported on this machine (`GET /api/resume/profile`).
+ *
+ * `draft` / `meta` come from the parse step, so reopening the panel can restore
+ * the card content without another model call. The full text stays server-side
+ * and is used by evaluate / tailor / image when no file is uploaded.
+ */
+export interface SavedResumeProfile {
+  exists: boolean
+  filename?: string
+  chars?: number
+  updatedAt?: string
+  draft?: Record<string, unknown>
+  meta?: Record<string, unknown>
+}
+
 /** Long image rendered from a resume and saved as the Boss resume image. */
 export interface ResumeImageResult {
   image: {
@@ -204,6 +220,79 @@ export interface ResumeImageResult {
   }
   meta?: Record<string, unknown>
   savedToBoss: boolean
+}
+
+/** One project block in a JD-tailored resume. */
+export interface TailoredResumeProject {
+  name?: string
+  role?: string
+  period?: string
+  bullets?: string[]
+}
+
+/** One experience block in a JD-tailored resume. */
+export interface TailoredResumeExperience {
+  company?: string
+  role?: string
+  period?: string
+  bullets?: string[]
+}
+
+/** One education block in a JD-tailored resume. */
+export interface TailoredResumeEducation {
+  school?: string
+  major?: string
+  degree?: string
+  period?: string
+}
+
+/**
+ * Structured one-page resume returned by `POST /api/resume/tailor`.
+ *
+ * `notes` is for the user only (what changed, which JD keywords had no evidence)
+ * and is never rendered into the exported DOCX/PDF.
+ */
+export interface TailoredResume {
+  name?: string
+  title?: string
+  contact?: string
+  summary?: string
+  skills?: string[]
+  projects?: TailoredResumeProject[]
+  experience?: TailoredResumeExperience[]
+  education?: TailoredResumeEducation[]
+  keywords?: string[]
+  notes?: string[]
+}
+
+/** One auto-generated tailored resume shown in the resume page. */
+export interface AutoTailorResult {
+  id: number
+  company?: string
+  jobName?: string
+  status?: string
+  error?: string
+  createdAt?: string
+  hasDocx?: boolean
+  hasPdf?: boolean
+}
+
+/** State of the "HR asks for resume -> auto tailor" watcher. */
+export interface AutoTailorState {
+  enabled: boolean
+  hasProfile: boolean
+  profileFilename?: string
+  profileChars?: number
+  profileUpdatedAt?: string
+  dailyLimit: number
+  todayGenerated: number
+  lastScanAt?: string
+  lastScanMessage?: string
+  lastScanDetected?: number
+  lastScanGenerated?: number
+  scanning?: boolean
+  browserReady?: boolean
+  results: AutoTailorResult[]
 }
 
 /** Metadata for the uploaded Boss resume image. */
@@ -473,16 +562,31 @@ export class JobsApi {
     return this.call('POST', '/api/data/account', { label })
   }
 
+  /** The last imported resume (filename + parse draft), restored on page open. */
+  async resumeProfile(): Promise<SavedResumeProfile> {
+    let response: Response
+    try {
+      response = await fetch(`${this.baseUrl}/api/resume/profile`)
+    } catch {
+      throw new ApiError('无法连接后端', '后端进程可能未启动')
+    }
+    const text = await response.text()
+    if (!response.ok) {
+      throw new ApiError(text || `读取已保存简历失败（${response.status}）`)
+    }
+    return JSON.parse(text) as SavedResumeProfile
+  }
+
   /**
    * Ask the model to score a resume (`POST /api/resume/evaluate`, multipart).
    *
-   * Kept separate from {@link JobsApi.uploadResumeImage}: that one stores an
-   * image for Boss, this one only reads the file, extracts text and returns a
-   * structured evaluation. Nothing is persisted server-side.
+   * Omit `file` to evaluate the resume text saved on the backend — that's how
+   * the page works after a reopen, when the browser no longer has the File.
    */
-  async evaluateResume(file: File): Promise<{ evaluation: ResumeEvaluation; meta?: Record<string, unknown> }> {
+  async evaluateResume(file?: File): Promise<{ evaluation: ResumeEvaluation; meta?: Record<string, unknown> }> {
     const body = new FormData()
-    body.append('file', file)
+    if (file) body.append('file', file)
+    else body.append('saved', 'true')
     let response: Response
     try {
       response = await fetch(`${this.baseUrl}/api/resume/evaluate`, { method: 'POST', body })
@@ -505,16 +609,188 @@ export class JobsApi {
   }
 
   /**
+   * Tailor a resume for one job's JD (`POST /api/resume/tailor`, multipart).
+   *
+   * Omit `file` to use the resume text saved on the backend. Returns structured
+   * content only; the user reviews it and then calls
+   * {@link JobsApi.exportTailoredResume} for DOCX/PDF.
+   */
+  async tailorResume(
+    file: File | undefined,
+    jd: string,
+    jobTitle?: string,
+    company?: string,
+  ): Promise<{ resume: TailoredResume; meta?: Record<string, unknown>; generatedAt?: string }> {
+    const body = new FormData()
+    if (file) body.append('file', file)
+    body.append('jd', jd)
+    if (jobTitle?.trim()) body.append('jobTitle', jobTitle.trim())
+    if (company?.trim()) body.append('company', company.trim())
+
+    let response: Response
+    try {
+      response = await fetch(`${this.baseUrl}/api/resume/tailor`, { method: 'POST', body })
+    } catch {
+      throw new ApiError('无法连接后端', '后端进程可能未启动')
+    }
+    const text = await response.text()
+    let parsed: unknown
+    try {
+      parsed = text ? JSON.parse(text) : undefined
+    } catch {
+      parsed = text
+    }
+    if (!response.ok) {
+      const record = (parsed ?? {}) as Record<string, unknown>
+      const message = typeof record['message'] === 'string' ? record['message'] : ''
+      throw new ApiError(message || `定制失败（${response.status}）`)
+    }
+    return parsed as { resume: TailoredResume; meta?: Record<string, unknown>; generatedAt?: string }
+  }
+
+  /** Download a tailored resume as DOCX or PDF (`POST /api/resume/tailor/{format}`). */
+  async exportTailoredResume(
+    resume: TailoredResume,
+    format: 'docx' | 'pdf',
+    jobTitle?: string,
+    company?: string,
+  ): Promise<Blob> {
+    let response: Response
+    try {
+      response = await fetch(`${this.baseUrl}/api/resume/tailor/${format}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ resume, jobTitle: jobTitle ?? '', company: company ?? '' }),
+      })
+    } catch {
+      throw new ApiError('无法连接后端', '后端进程可能未启动')
+    }
+    if (!response.ok) {
+      const message = await response.text()
+      throw new ApiError(message || `导出失败（${response.status}）`)
+    }
+    return await response.blob()
+  }
+
+  /** Current state of the Boss chat -> auto tailor watcher. */
+  async autoTailorState(): Promise<AutoTailorState> {
+    let response: Response
+    try {
+      response = await fetch(`${this.baseUrl}/api/resume/auto`)
+    } catch {
+      throw new ApiError('无法连接后端', '后端进程可能未启动')
+    }
+    const text = await response.text()
+    if (!response.ok) {
+      throw new ApiError(text || `读取自动生成状态失败（${response.status}）`)
+    }
+    return JSON.parse(text) as AutoTailorState
+  }
+
+  /**
+   * Enable/disable auto tailoring. Enabling with a file also saves that resume's
+   * extracted text locally for unattended generation.
+   */
+  async setAutoTailor(enabled: boolean, file?: File): Promise<AutoTailorState> {
+    const body = new FormData()
+    body.append('enabled', enabled ? 'true' : 'false')
+    if (file) body.append('file', file)
+    let response: Response
+    try {
+      response = await fetch(`${this.baseUrl}/api/resume/auto`, { method: 'POST', body })
+    } catch {
+      throw new ApiError('无法连接后端', '后端进程可能未启动')
+    }
+    const text = await response.text()
+    let parsed: unknown
+    try {
+      parsed = text ? JSON.parse(text) : undefined
+    } catch {
+      parsed = text
+    }
+    if (!response.ok) {
+      const record = (parsed ?? {}) as Record<string, unknown>
+      const message = typeof record['message'] === 'string' ? record['message'] : ''
+      throw new ApiError(message || `保存自动生成设置失败（${response.status}）`)
+    }
+    return parsed as AutoTailorState
+  }
+
+  /** Clear the saved resume text and disable auto tailoring. */
+  async clearAutoTailorProfile(): Promise<AutoTailorState> {
+    let response: Response
+    try {
+      response = await fetch(`${this.baseUrl}/api/resume/auto/profile`, { method: 'DELETE' })
+    } catch {
+      throw new ApiError('无法连接后端', '后端进程可能未启动')
+    }
+    const text = await response.text()
+    if (!response.ok) {
+      throw new ApiError(text || `清除失败（${response.status}）`)
+    }
+    return JSON.parse(text) as AutoTailorState
+  }
+
+  /** Trigger one Boss chat scan now; the backend runs it asynchronously. */
+  async scanAutoTailor(): Promise<{ started: boolean; message?: string; state?: AutoTailorState }> {
+    let response: Response
+    try {
+      response = await fetch(`${this.baseUrl}/api/resume/auto/scan`, { method: 'POST' })
+    } catch {
+      throw new ApiError('无法连接后端', '后端进程可能未启动')
+    }
+    const text = await response.text()
+    const parsed = text ? JSON.parse(text) : {}
+    if (!response.ok) {
+      throw new ApiError(parsed.message || `扫描失败（${response.status}）`)
+    }
+    return parsed as { started: boolean; message?: string; state?: AutoTailorState }
+  }
+
+  /** Retry one failed auto-generated result. */
+  async retryAutoTailor(id: number): Promise<{ success: boolean; message?: string; state?: AutoTailorState }> {
+    let response: Response
+    try {
+      response = await fetch(`${this.baseUrl}/api/resume/auto/${id}/retry`, { method: 'POST' })
+    } catch {
+      throw new ApiError('无法连接后端', '后端进程可能未启动')
+    }
+    const text = await response.text()
+    const parsed = text ? JSON.parse(text) : {}
+    if (!response.ok) {
+      throw new ApiError(parsed.message || `重试失败（${response.status}）`)
+    }
+    return parsed as { success: boolean; message?: string; state?: AutoTailorState }
+  }
+
+  /** Download one auto-generated DOCX/PDF. */
+  async downloadAutoTailor(id: number, format: 'docx' | 'pdf'): Promise<Blob> {
+    let response: Response
+    try {
+      response = await fetch(`${this.baseUrl}/api/resume/auto/${id}/${format}`)
+    } catch {
+      throw new ApiError('无法连接后端', '后端进程可能未启动')
+    }
+    if (!response.ok) {
+      const message = await response.text()
+      throw new ApiError(message || `下载失败（${response.status}）`)
+    }
+    return await response.blob()
+  }
+
+  /**
    * Render a resume into a long image and save it as the Boss resume image
    * (`POST /api/resume/image`, multipart).
    *
    * One call does both: the backend lays the extracted text out with Java2D and
    * writes the result into the same storage the manual upload uses, so an
    * enabled `发送图片简历` will send this image without a second upload.
+   * Omit `file` to render the resume text saved on the backend.
    */
-  async generateResumeImage(file: File): Promise<ResumeImageResult> {
+  async generateResumeImage(file?: File): Promise<ResumeImageResult> {
     const body = new FormData()
-    body.append('file', file)
+    if (file) body.append('file', file)
+    else body.append('saved', 'true')
     let response: Response
     try {
       response = await fetch(`${this.baseUrl}/api/resume/image`, { method: 'POST', body })

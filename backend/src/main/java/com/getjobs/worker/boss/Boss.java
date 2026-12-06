@@ -452,6 +452,9 @@ public class Boss {
                 // 统一从请求返回的 JSON 中获取数据并做过滤
                 String jobName = null;
                 String jobSalary = null;
+                String jobDegree = null;
+                String jobExperience = null;
+                String jobTypeField = null;
                 java.util.List<String> tags = new java.util.ArrayList<>();
                 String jobDesc = null;
                 String bossName = null;
@@ -478,11 +481,12 @@ public class Boss {
                             jobName = jobInfo.optString("jobName", "");
                             jobSalary = jobInfo.optString("salaryDesc", "");
                             String city = jobInfo.optString("locationName", "");
-                            String exp = jobInfo.optString("experienceName", "");
-                            String deg = jobInfo.optString("degreeName", "");
+                            jobExperience = jobInfo.optString("experienceName", "");
+                            jobDegree = jobInfo.optString("degreeName", "");
+                            jobTypeField = jobInfo.optString("jobType", "");
                             if (!city.isEmpty()) tags.add(city);
-                            if (!exp.isEmpty()) tags.add(exp);
-                            if (!deg.isEmpty()) tags.add(deg);
+                            if (!jobExperience.isEmpty()) tags.add(jobExperience);
+                            if (!jobDegree.isEmpty()) tags.add(jobDegree);
                             jobDesc = jobInfo.optString("postDescription", "");
                         }
 
@@ -520,6 +524,23 @@ public class Boss {
                 if (bossJobTitle != null && blackRecruiters != null && blackRecruiters.stream().anyMatch(bossJobTitle::contains)) {
                     String term = findMatchedTerm(blackRecruiters, bossJobTitle);
                     log.info("被过滤：招聘者黑名单命中 | 公司：{} | 岗位：{} | 招聘者：{} | 关键词：{}", bossCompany != null ? bossCompany : "", jobName != null ? jobName : "", bossJobTitle, term != null ? term : "");
+                    continue;
+                }
+
+                // 学历兜底：Boss 搜索的 degree 条件并不可靠，仍会返回硕士/博士岗位。
+                // 这里按详情里的 degreeName 再判一次，避免给高于配置学历的岗位打招呼。
+                if (isDegreeAboveConfigured(config.getDegree(), jobDegree)) {
+                    log.info("被过滤：岗位学历高于筛选配置 | 公司：{} | 岗位：{} | 学历：{}",
+                            bossCompany, jobName, jobDegree);
+                    continue;
+                }
+
+                // 实习兜底：Boss 搜索的 jobType 参数并不可靠，正式岗位仍会混进来。
+                // 只在求职类型选了「实习」时启用，避免把 20-35K 的社招岗位当实习投。
+                if (isInternshipOnlyConfigured(config.getJobType())
+                        && !isInternshipJob(jobName, jobSalary, jobExperience, jobTypeField)) {
+                    log.info("被过滤：非实习岗位 | 公司：{} | 岗位：{} | 薪资：{} | 经验：{}",
+                            bossCompany, jobName, jobSalary, jobExperience);
                     continue;
                 }
 
@@ -764,6 +785,75 @@ public class Boss {
         } catch (Exception ignore) {
         }
         return null;
+    }
+
+    /**
+     * 岗位学历是否高于筛选配置。
+     *
+     * <p>Boss 的搜索参数 degree 只是预筛，实际结果里仍会混入硕士/博士岗位。
+     * Worker 侧的学历已转成选项 code（本科=203、硕士=204、博士=205），这里用
+     * 详情里的 degreeName 再做一次兜底；配置含「不限」时不拦截。
+     */
+    static boolean isDegreeAboveConfigured(List<String> configured, String jobDegree) {
+        if (configured == null || configured.isEmpty()) return false;
+        if (configured.contains("0") || configured.contains("不限")) return false;
+        if (jobDegree == null) return false;
+        String value = jobDegree.trim();
+        if (value.isEmpty() || value.contains("不限")) return false;
+        int jobRank = degreeRank(value);
+        if (jobRank <= 0) return false;
+        int maxRank = configured.stream().mapToInt(Boss::degreeRank).max().orElse(0);
+        return maxRank > 0 && jobRank > maxRank;
+    }
+
+    /** 求职类型是否为实习（兼容选项 code 4/1902 与名称）。 */
+    static boolean isInternshipOnlyConfigured(String jobType) {
+        if (jobType == null) return false;
+        String value = jobType.trim();
+        return "4".equals(value) || "1902".equals(value) || value.contains("实习");
+    }
+
+    /**
+     * 判断岗位是否为实习。
+     *
+     * <p>Boss 的搜索 jobType 参数不能可靠地只返回实习，详情里的 jobType 也不是
+     * 简单的全职/实习二值：4 = 实习（样本均按天/周计薪），5 = 在校/应届（含
+     * 正式校招），0/6 = 普通/兼职。这里结合标题、薪资单位和实习排期兜底，
+     * 宁可少投，也不把正式岗位当实习发招呼。
+     */
+    static boolean isInternshipJob(String jobName, String salary, String experience, String jobType) {
+        String title = jobName == null ? "" : jobName;
+        String pay = salary == null ? "" : salary;
+        String exp = experience == null ? "" : experience;
+        String type = jobType == null ? "" : jobType.trim();
+        if (title.contains("实习") || title.contains("见习")) return true;
+        if (pay.contains("元/天")) return true;
+        if (exp.matches(".*\\d+天/周.*")) return true;
+        return "4".equals(type);
+    }
+
+    /** 学历选项的层级；数字越小要求越低，0 表示不限或未知。 */
+    private static int degreeRank(String value) {
+        if (value == null) return 0;
+        String text = value.trim();
+        switch (text) {
+            case "209": case "初中及以下": return 1;
+            case "208": case "中专/中技": return 2;
+            case "206": case "高中": return 3;
+            case "202": case "大专": return 4;
+            case "203": case "本科": return 5;
+            case "204": case "硕士": return 6;
+            case "205": case "博士": return 7;
+            default:
+                if (text.contains("博士")) return 7;
+                if (text.contains("硕士")) return 6;
+                if (text.contains("本科")) return 5;
+                if (text.contains("大专")) return 4;
+                if (text.contains("高中")) return 3;
+                if (text.contains("中专")) return 2;
+                if (text.contains("初中")) return 1;
+                return 0;
+        }
     }
 
     public static String buildSearchUrl(BossConfig config, String cityCode) {
@@ -2082,6 +2172,9 @@ public class Boss {
         // 所有用户自定义 prompt（含 %s 模板）都追加硬长度要求；运行时仍会校验，
         // 不依赖用户修改数据库里的旧提示词。
         requestMessage += "\n\n" + greetingLengthInstruction();
+        // 逐岗位模式下没有单独的「AI 匹配」调用，把相关性判断并入同一次请求：
+        // 明显不相关的岗位直接返回 false，由 enforceAiGreetingLength 跳过。
+        requestMessage += "\n\n" + relevanceInstruction();
 
         try {
             String result = aiService.sendRequest(requestMessage);
@@ -2167,6 +2260,17 @@ public class Boss {
         return "请生成一段自然、真诚、具体的中文求职打招呼语，严格控制在80至120个汉字或字符内（2到3句，不要分段）；"
                 + "第一句点明与岗位最匹配的技术栈或业务经验，第二句用个人介绍里真实存在的成果支撑（有数字就带数字），"
                 + "最后一句表达求职意向；不要出现公司名和岗位名称，不要编造未提供的信息；只输出消息正文。";
+    }
+
+    /**
+     * 相关性兜底：逐岗位模式没有单独的 AI 匹配调用，这里把「不相关就返回 false」
+     * 合并进同一次招呼语生成请求，避免电商运营、销售、客服等岗位被强行匹配。
+     */
+    static String relevanceInstruction() {
+        return "最后再判断一次：如果该岗位与求职者的个人介绍和求职方向明显不相关"
+                + "（例如电商运营、销售、客服、市场、人事、行政、财务、数据标注、非技术产品经理等），"
+                + "必须只输出 false，不要生成招呼语，也不要把 AI/技术经历强行套到这些岗位上；"
+                + "只有相关岗位才输出上面的招呼语。";
     }
 
     static boolean isAiRejectResponse(String result) {

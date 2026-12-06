@@ -10,24 +10,30 @@ import static com.getjobs.worker.utils.Constant.UNLIMITED_CODE;
 public class JobUtils {
 
     public static String appendParam(String name, String value) {
-        if (value == null || value.isEmpty()) {
+        if (isUnlimited(value)) {
             return "";
         }
-        return Optional.of(value)
-                .filter(v -> !Objects.equals(UNLIMITED_CODE, v))
-                .map(v -> "&" + name + "=" + v)
-                .orElse("");
+        return "&" + name + "=" + value;
     }
 
     public static String appendListParam(String name, List<String> values) {
-        // 需求：如果列表包含 0（UNLIMITED_CODE），表示该参数不设置，直接返回 null
+        // 0（UNLIMITED_CODE）和中文“不限”都表示该参数不设置。
+        // 51job 新版把 jobArea=不限 当成无效地区，会直接返回 0 个岗位；
+        // 这里统一过滤掉，让请求回到全国/不限。
         if (values == null || values.isEmpty()) {
             return "";
         }
-        if (values.stream().anyMatch(v -> Objects.equals(UNLIMITED_CODE, v))) {
+        if (values.stream().anyMatch(JobUtils::isUnlimited)) {
             return "";
         }
         return "&" + name + "=" + String.join(",", values);
+    }
+
+    private static boolean isUnlimited(String value) {
+        return value == null
+                || value.isEmpty()
+                || Objects.equals(UNLIMITED_CODE, value)
+                || "不限".equals(value.trim());
     }
 
     // getConfig(Class<T>) 方法已移除；配置改为由各平台服务通过数据库读取构建

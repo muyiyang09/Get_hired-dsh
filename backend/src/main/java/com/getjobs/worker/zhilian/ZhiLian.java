@@ -141,94 +141,247 @@ public class ZhiLian {
      * 按关键词投递
      */
     private void deliverByKeyword(String keyword, String baseUrl) {
-        if (isLimit) {
-            return;
-        }
-
+        if (isLimit) return;
         try {
             log.info("开始投递关键词: {}", keyword);
             sendProgress("正在搜索关键词: " + keyword, null, null);
 
-            // 导航到搜索页面（路径参数：jl+城市码 + p1 + sl）
             page.navigate(baseUrl);
             PlaywrightUtil.sleep(2);
+            log.info("搜索页已打开：{} | {}", page.url(), page.title());
 
-            // 在搜索框输入关键词并触发搜索（Enter键更稳健）
-            try {
-                Locator keywordInput = findKeywordInput();
-                if (keywordInput == null || keywordInput.count() == 0) {
-                    log.warn("未找到搜索输入框，跳过关键词: {}", keyword);
-                    return;
-                }
-                keywordInput.fill("");
-                keywordInput.fill(keyword);
-                try { keywordInput.press("Enter"); } catch (Exception ignored) {}
-                PlaywrightUtil.sleep(2);
-            } catch (Exception e) {
-                log.warn("搜索框输入关键词失败，跳过当前关键词: {}", e.getMessage());
+            // 新版智联：input.query-sug__input + button.query-sug__button
+            Locator keywordInput = page.locator("input.query-sug__input").first();
+            if (keywordInput.count() == 0) {
+                log.warn("未找到新版搜索输入框，当前URL：{}", page.url());
+                sendProgress("未找到搜索输入框，可能页面结构变化", null, null);
                 return;
             }
-
-            // 等待岗位列表加载（CSS选择器）
-            try {
-                page.waitForSelector("div.joblist-box__item",
-                    new Page.WaitForSelectorOptions().setTimeout(10_000));
-            } catch (Exception e) {
-                log.warn("等待岗位列表超时，跳过当前关键词");
-                return;
+            keywordInput.click();
+            keywordInput.fill("");
+            keywordInput.fill(keyword);
+            Locator searchButton = page.locator("button.query-sug__button").first();
+            if (searchButton.count() > 0 && searchButton.isVisible()) {
+                searchButton.click();
+            } else {
+                keywordInput.press("Enter");
             }
+            PlaywrightUtil.sleep(2);
 
-            // 遍历所有页面：仅以“下一页”按钮禁用状态为主，最多50页
-            int pageNum = 1;
-            while (pageNum <= 50) {
-                if (shouldStop() || isLimit) {
-                    sendProgress("用户取消投递或已达上限", null, null);
-                    return;
-                }
-
-                log.info("开始投递【{}】关键词，第【{}】页...", keyword, pageNum);
-                sendProgress(String.format("正在投递第%d页", pageNum), pageNum, 50);
-
-                // 等待岗位列表出现（CSS选择器）
-                try {
-                    page.waitForSelector("div.positionlist",
-                        new Page.WaitForSelectorOptions().setTimeout(10_000));
-                } catch (Exception e) {
-                    log.warn("等待岗位列表失败，刷新页面重试");
-                    page.reload();
-                    PlaywrightUtil.sleep(1);
-                }
-
-                // 投递当前页面
-                if (!deliverCurrentPage(keyword)) {
-                    break;
-                }
-
-                PlaywrightUtil.sleep(2);
-
-                // 判断是否还有下一页
-                if (isNextDisabled()) {
-                    log.info("下一页按钮不可点击，结束翻页");
-                    break;
-                }
-
-                // 点击下一页
-                Locator nextBtn = page.locator("a.soupager__btn:has-text(\"下一页\")");
-                if (nextBtn.count() > 0) {
-                    try { nextBtn.first().scrollIntoViewIfNeeded(); } catch (Exception ignored) {}
-                    nextBtn.first().click();
-                    PlaywrightUtil.sleep(2);
-                    pageNum++;
+            try {
+                page.waitForSelector("div.job-card",
+                        new Page.WaitForSelectorOptions().setTimeout(12_000));
+            } catch (Exception error) {
+                String body = "";
+                try { body = page.locator("body").innerText(); } catch (Exception ignored) { }
+                if (body.contains("暂无") || body.contains("未找到") || body.contains("没有找到")) {
+                    sendProgress("该关键词暂无职位，跳过：" + keyword, null, null);
                 } else {
-                    log.info("未找到下一页按钮，结束翻页");
-                    break;
+                    sendProgress("未找到岗位卡片，可能页面结构变化：" + keyword, null, null);
                 }
+                log.warn("关键词【{}】未加载到岗位卡片，当前URL：{}", keyword, page.url());
+                return;
             }
 
+            int count = page.locator("div.job-card").count();
+            log.info("关键词【{}】搜索到 {} 个岗位卡片，URL：{}", keyword, count, page.url());
+            sendProgress("搜索到 " + count + " 个岗位，开始投递", null, null);
+            deliverNewPage(keyword);
             log.info("关键词【{}】投递完成", keyword);
         } catch (Exception e) {
             log.error("投递关键词【{}】时出现异常", keyword, e);
         }
+    }
+
+    /**
+     * 新版智联是「左侧岗位列表 + 右侧详情」的分栏页：
+     * 逐个点击 div.job-card，右侧出现「立即投递」按钮，再点击投递。
+     */
+    private void deliverNewPage(String keyword) {
+        final int cap = 40;
+        int processed = 0;
+        java.util.Set<String> seen = new java.util.HashSet<>();
+
+        for (int round = 0; round < 6 && processed < cap; round++) {
+            int count = page.locator("div.job-card").count();
+            if (count == 0) break;
+
+            for (int i = 0; i < count && processed < cap; i++) {
+                if (shouldStop() || isLimit) return;
+
+                Locator card = page.locator("div.job-card").nth(i);
+                String title = firstNonBlank(
+                        safeGetText(card, ".job-card__title-main"),
+                        safeGetText(card, ".job-card__title-clamp"));
+                String company = firstNonBlank(
+                        safeGetText(card, ".job-card__company"),
+                        safeGetText(card, ".job-card__company-name"));
+                if (title.isBlank()) continue;
+
+                String key = title.trim() + "|" + company.trim();
+                if (!seen.add(key)) continue;
+
+                try {
+                    card.click();
+                } catch (Exception error) {
+                    try {
+                        card.locator(".job-card__title-main, .job-card__title-clamp").first().click();
+                    } catch (Exception ignored) {
+                        continue;
+                    }
+                }
+                PlaywrightUtil.sleep(1);
+                try {
+                    page.waitForSelector("button.job-detail-summary__apply",
+                            new Page.WaitForSelectorOptions().setTimeout(6_000));
+                } catch (Exception ignored) { }
+
+                String jobLink = null;
+                try {
+                    jobLink = page.locator("a[href*='/jobdetail/']").first().getAttribute("href");
+                } catch (Exception ignored) { }
+                jobLink = normalizeUrl(jobLink);
+                String jobId = extractJobIdFromLink(jobLink);
+                if (jobId == null || jobId.isBlank()) {
+                    jobId = "zhaopin-" + Integer.toHexString(key.hashCode());
+                }
+
+                String salary = safeGetText(card, ".job-card__salary");
+                String companyRow = safeGetText(card, ".job-card__company-row");
+                String location = companyRow.replace(company, "").trim();
+                PageJob job = new PageJob(i, jobId, title, company, jobLink, salary, location, "", "");
+
+                ZhilianJobDataEntity existing = null;
+                try { existing = zhilianService.getByJobId(jobId); } catch (Exception ignored) { }
+                if (existing == null) {
+                    try {
+                        ZhilianJobDataEntity entity = new ZhilianJobDataEntity();
+                        entity.setJobId(jobId);
+                        entity.setJobTitle(title);
+                        entity.setJobLink(jobLink);
+                        entity.setSalary(salary);
+                        entity.setLocation(location);
+                        entity.setExperience("");
+                        entity.setDegree("");
+                        entity.setCompanyName(company);
+                        entity.setDeliveryStatus("未投递");
+                        zhilianService.insertJob(entity);
+                    } catch (Exception error) {
+                        log.warn("保存岗位数据失败: {}", error.getMessage());
+                    }
+                } else if ("已投递".equals(existing.getDeliveryStatus())) {
+                    log.info("已投递，跳过：{} | {}", title, company);
+                    continue;
+                }
+
+                if (aiJobMatchService.enabled()) {
+                    AiJobMatchService.MatchResult match = evaluateMatch(job);
+                    if (match != null) {
+                        int minScore = aiJobMatchService.minScore();
+                        if (match.shouldSkip(minScore)) {
+                            String reason = "AI匹配分 " + match.score() + "（阈值 " + minScore + "）"
+                                    + (match.reason().isEmpty() ? "" : "：" + match.reason());
+                            try { zhilianService.markFilteredByJobId(jobId, reason); } catch (Exception ignored) { }
+                            log.info("AI 匹配不足，跳过：{} | {}", title, reason);
+                            sendProgress("AI 匹配不足，跳过：" + title, processed, cap);
+                            continue;
+                        }
+                    }
+                }
+
+                Locator apply = page.locator("button.job-detail-summary__apply").first();
+                if (apply.count() == 0) {
+                    log.info("岗位【{}】未找到立即投递按钮，跳过", title);
+                    continue;
+                }
+                String applyText = "";
+                try { applyText = apply.innerText(); } catch (Exception ignored) { }
+                if (applyText != null && (applyText.contains("已投递") || applyText.contains("继续沟通"))) {
+                    log.info("岗位【{}】状态为【{}】，跳过", title, applyText.trim());
+                    continue;
+                }
+
+                try {
+                    apply.click();
+                    PlaywrightUtil.sleep(1);
+                    handleNewApplyDialog();
+                    try { zhilianService.markDeliveredByJobId(jobId); } catch (Exception ignored) { }
+                    processed++;
+                    log.info("已投递：{} | {} | jobId={}", title, company, jobId);
+                    sendProgress("已投递：" + title, processed, cap);
+                } catch (Exception error) {
+                    log.warn("投递失败，继续下一个岗位：{} | {}", title, error.getMessage());
+                }
+
+                if (checkIsLimit()) {
+                    sendProgress("用户取消投递或已达上限", null, null);
+                    return;
+                }
+            }
+
+            if (processed >= cap) break;
+            int before = page.locator("div.job-card").count();
+            loadMoreCards();
+            PlaywrightUtil.sleep(2);
+            int after = page.locator("div.job-card").count();
+            if (after <= before) break;
+        }
+    }
+
+    private void handleNewApplyDialog() {
+        try {
+            Locator dialogs = page.locator(".el-dialog, .s-dialog, [role='dialog']");
+            int count = Math.min(dialogs.count(), 3);
+            for (int d = 0; d < count; d++) {
+                Locator buttons = dialogs.nth(d).locator("button");
+                for (int i = 0; i < buttons.count(); i++) {
+                    Locator button = buttons.nth(i);
+                    if (!button.isVisible()) continue;
+                    String text = button.innerText();
+                    if (text != null && (text.contains("确定") || text.contains("确认") || text.contains("投递"))) {
+                        button.click();
+                        PlaywrightUtil.sleep(1);
+                        return;
+                    }
+                }
+            }
+        } catch (Exception ignored) { }
+    }
+
+    private void loadMoreCards() {
+        try {
+            Locator more = page.getByText("加载更多", new Page.GetByTextOptions().setExact(true)).first();
+            if (more.count() > 0 && more.isVisible()) {
+                more.click();
+                return;
+            }
+            Locator next = page.locator("button:has-text('下一页'), a:has-text('下一页')").first();
+            if (next.count() > 0 && next.isVisible()) {
+                next.click();
+                return;
+            }
+            Locator panel = page.locator(".job-list-panel, .jobs-split-page__body").first();
+            if (panel.count() > 0) {
+                panel.evaluate("el => el.scrollTo(0, el.scrollHeight)");
+            } else {
+                page.evaluate("window.scrollTo(0, document.body.scrollHeight)");
+            }
+        } catch (Exception ignored) { }
+    }
+
+    private static String firstNonBlank(String... values) {
+        for (String value : values) {
+            if (value != null && !value.isBlank()) return value.trim();
+        }
+        return "";
+    }
+
+    private static String normalizeUrl(String url) {
+        if (url == null || url.isBlank()) return null;
+        String value = url.trim();
+        if (value.startsWith("//")) return "https:" + value;
+        if (value.startsWith("/")) return "https://www.zhaopin.com" + value;
+        return value;
     }
 
     /**
@@ -628,10 +781,17 @@ public class ZhiLian {
      * 构建基础搜索URL（不含关键词，由搜索框触发）
      */
     private String buildBaseUrl(int pageNum) {
-        StringBuilder url = new StringBuilder(HOME_URL);
-        url.append("jl").append(config.getCityCode()).append("/");
-        url.append("p").append(pageNum).append("?");
-        url.append(JobUtils.appendParam("sl", config.getSalary()));
+        // 新版智联：/jobs/?jl=<城市码>。
+        // 旧配置里的“不限”是 0，但新版站点会把 jl=0 落到当前城市（这里是吉林），
+        // 全国需要用 489；具体城市仍用原来的 530/538/765 等代码。
+        String code = config.getCityCode() == null ? "" : config.getCityCode().trim();
+        if (code.isEmpty() || "0".equals(code)) {
+            code = "489";
+        }
+        StringBuilder url = new StringBuilder("https://www.zhaopin.com/jobs/?jl=").append(code);
+        if ("489".equals(code)) {
+            url.append("&jt=20000200000000&order=4");
+        }
         return url.toString();
     }
 

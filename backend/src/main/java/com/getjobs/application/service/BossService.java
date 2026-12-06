@@ -51,6 +51,35 @@ public class BossService {
     private final BossJobDataMapper bossJobDataMapper;
     private final javax.sql.DataSource dataSource;
 
+    /**
+     * 旧库的 jobType 选项只有不限/全职/兼职，没有「实习」。
+     *
+     * <p>Boss 详情里的 jobType=4 表示实习岗；这里补一行选项，前端才能在
+     * 「求职类型」里选实习，Worker 也能据此开启非实习岗位的兜底过滤。
+     */
+    @jakarta.annotation.PostConstruct
+    public void ensureInternshipJobTypeOption() {
+        try {
+            QueryWrapper<BossOptionEntity> wrapper = new QueryWrapper<>();
+            wrapper.eq("type", "jobType").eq("name", "实习");
+            if (bossOptionMapper.selectCount(wrapper) > 0) {
+                return;
+            }
+            BossOptionEntity option = new BossOptionEntity();
+            option.setType("jobType");
+            option.setName("实习");
+            option.setCode("4");
+            option.setSortOrder(2);
+            option.setCreatedAt(LocalDateTime.now());
+            option.setUpdatedAt(LocalDateTime.now());
+            bossOptionMapper.insert(option);
+            log.info("已补充 Boss 求职类型选项：实习");
+        } catch (Exception error) {
+            // 选项缺失只影响筛选能力，不应该阻止应用启动
+            log.warn("补充 Boss 实习选项失败：{}", error.getMessage());
+        }
+    }
+
     /** 为旧数据库补充开关，不覆盖已有配置；新空库也会在首次启动时补齐。 */
     @jakarta.annotation.PostConstruct
     public void ensureRepeatChatColumn() {
